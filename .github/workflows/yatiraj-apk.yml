@@ -1,7 +1,8 @@
 name: Build Yatiraj APK
 
-# Renames the visible app name from Laya to Yatiraj, then builds an APK
-# you can install on any Android phone.
+# Renames the visible app name from Laya to Yatiraj, uses your own pictures
+# (folder "yatiraj-icon") for the app icon and the logo inside the app, then
+# builds an APK you can install.
 # Start it from the Actions tab: "Build Yatiraj APK" -> "Run workflow".
 
 on:
@@ -181,6 +182,285 @@ jobs:
           PYEOF
           python3 -I "$RUNNER_TEMP/rename_brand.py" .
 
+      - name: Use my own icon and logo (only if pictures were added)
+        if: ${{ hashFiles('yatiraj-icon/**', 'yatiraj-icon.*') != '' }}
+        run: |
+          cat > "$RUNNER_TEMP/make_icon.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          """Use your own pictures for the app icon and the small logo inside the app.
+
+          Put one or two pictures in the folder yatiraj-icon/ (png, jpg, webp):
+            * a picture WITHOUT transparent parts  -> the app icon on the home screen
+            * a picture WITH a see-through background (png) -> the small logo inside the
+              app (drawn as a one-colour outline so it works on dark and light screens)
+          If only a see-through picture is given it is used for both.
+          If no picture is found the original icon and logo are kept.
+
+          Usage: python3 make_icon.py <repo-root> [--preview <folder>]
+          """
+          import glob
+          import os
+          import re
+          import statistics
+          import sys
+
+          import cv2
+          import numpy as np
+          from PIL import Image, ImageDraw
+
+          root = sys.argv[1]
+          preview = sys.argv[sys.argv.index("--preview") + 1] if "--preview" in sys.argv else None
+          if preview:
+              os.makedirs(preview, exist_ok=True)
+          EXTS = (".png", ".jpg", ".jpeg", ".webp")
+
+          # the original logo's own coordinate box (see LayaMark.kt)
+          VIEW_W, VIEW_H = 219.55, 281.52
+          ORIGIN_X, ORIGIN_Y = 143.06, 106.74
+
+          paths = sorted(
+              glob.glob(os.path.join(root, "yatiraj-icon", "*"))
+              + glob.glob(os.path.join(root, "yatiraj-icon.*"))
+          )
+          paths = [p for p in paths if p.lower().endswith(EXTS)]
+          if not paths:
+              print("No icon picture found; keeping the original icon and logo.")
+              sys.exit(0)
+
+
+          def load(p):
+              im = Image.open(p)
+              im.load()
+              return im.convert("RGBA")
+
+
+          def is_transparent(im):
+              a = np.asarray(im.getchannel("A"))
+              return (a < 128).mean() > 0.03
+
+
+          pics = [(p, load(p)) for p in paths]
+          opaque = [(p, im) for p, im in pics if not is_transparent(im)]
+          see_through = [(p, im) for p, im in pics if is_transparent(im)]
+          icon_pic = (opaque or see_through)[0]
+          logo_pic = see_through[0] if see_through else None
+          print("App icon picture :", icon_pic[0])
+          print("In-app logo from :", logo_pic[0] if logo_pic else "(none, original kept)")
+
+          res = os.path.join(root, "app", "src", "main", "res")
+
+
+          # ----------------------------------------------------------------- app icon
+          def square(im):
+              w, h = im.size
+              s = max(w, h)
+              out = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+              out.paste(im, ((s - w) // 2, (s - h) // 2))
+              return out
+
+
+          def make_app_icon(im):
+              full_bleed = not is_transparent(im)
+              if full_bleed:
+                  # a photo: crop to a centred square, no empty margins
+                  w, h = im.size
+                  s = min(w, h)
+                  im = im.crop(((w - s) // 2, (h - s) // 2, (w - s) // 2 + s, (h - s) // 2 + s))
+              else:
+                  im = square(im)
+              s = im.size[0]
+              if full_bleed:
+                  px = im.convert("RGB").load()
+                  edge = []
+                  for i in range(s):
+                      edge += [px[i, 0], px[i, s - 1], px[0, i], px[s - 1, i]]
+                  bg = tuple(int(statistics.median(p[c] for p in edge)) for c in range(3))
+              else:
+                  bg = (255, 255, 255)
+              print("Icon background colour: #%02X%02X%02X" % bg, "| full picture:", full_bleed)
+
+              def fitted(canvas, fraction):
+                  out = Image.new("RGBA", (canvas, canvas), (0, 0, 0, 0))
+                  size = int(canvas * fraction)
+                  out.alpha_composite(im.resize((size, size), Image.LANCZOS), ((canvas - size) // 2,) * 2)
+                  return out
+
+              # adaptive icon (Android 8 and newer): the phone shows the middle two thirds
+              fg = fitted(648, 1.0 if full_bleed else 0.60)
+              fg.save(os.path.join(res, "drawable", "ic_launcher_foreground.png"))
+              old = os.path.join(res, "drawable", "ic_launcher_foreground.xml")
+              if os.path.exists(old):
+                  os.remove(old)
+              with open(os.path.join(res, "drawable", "ic_launcher_background.xml"), "w") as f:
+                  f.write(
+                      '<vector xmlns:android="http://schemas.android.com/apk/res/android"\n'
+                      '    android:width="108dp"\n    android:height="108dp"\n'
+                      '    android:viewportWidth="1024"\n    android:viewportHeight="1024">\n'
+                      '    <path android:fillColor="#FF%02X%02X%02X" '
+                      'android:pathData="M0,0h1024v1024h-1024z" />\n</vector>\n' % bg
+                  )
+              adaptive = (
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
+                  '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                  '    <background android:drawable="@drawable/ic_launcher_background" />\n'
+                  '    <foreground android:drawable="@drawable/ic_launcher_foreground" />\n'
+                  "</adaptive-icon>\n"
+              )
+              for name in ("ic_launcher.xml", "ic_launcher_round.xml"):
+                  with open(os.path.join(res, "mipmap-anydpi", name), "w") as f:
+                      f.write(adaptive)
+
+              # older phones (Android 7 and below)
+              for dens, px in {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}.items():
+                  for rnd in (False, True):
+                      base = Image.new("RGBA", (px, px), bg + (255,))
+                      base.alpha_composite(fitted(px, (1.0 if full_bleed else (0.66 if rnd else 0.80))))
+                      if rnd:
+                          mask = Image.new("L", (px * 4, px * 4), 0)
+                          ImageDraw.Draw(mask).ellipse((0, 0, px * 4 - 1, px * 4 - 1), fill=255)
+                          base.putalpha(mask.resize((px, px), Image.LANCZOS))
+                      base.save(
+                          os.path.join(res, "mipmap-" + dens, "ic_launcher_round.webp" if rnd else "ic_launcher.webp"),
+                          "WEBP", lossless=True,
+                      )
+              return fg, bg
+
+
+          fg_img, bg_col = make_app_icon(icon_pic[1])
+
+
+          # ------------------------------------------------------------ in-app logo
+          def outline(im, box_w, box_h, off_x, off_y, fill=0.94):
+              """The picture's shape as vector path text that fits the given box."""
+              a = np.asarray(im.getchannel("A"))
+              ys, xs = np.where(a > 128)
+              if len(xs) == 0:
+                  return None
+              a = a[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+              bh, bw = a.shape
+              work = 900.0 / max(bh, bw)
+              mask = cv2.resize((a > 128).astype(np.uint8) * 255, (max(1, int(bw * work)), max(1, int(bh * work))),
+                                interpolation=cv2.INTER_AREA)
+              mask = (mask > 127).astype(np.uint8) * 255
+              cnts, hier = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+              total = mask.shape[0] * mask.shape[1]
+              scale = min(box_w * fill / mask.shape[1], box_h * fill / mask.shape[0])
+              ox = off_x + (box_w - mask.shape[1] * scale) / 2
+              oy = off_y + (box_h - mask.shape[0] * scale) / 2
+              parts = []
+              for i, c in enumerate(cnts):
+                  if cv2.contourArea(c) < total * 0.0004:
+                      continue
+                  hole = hier[0][i][3] != -1
+                  c = cv2.approxPolyDP(c, 1.1, True)[:, 0, :].astype(float)
+                  if len(c) < 3:
+                      continue
+                  area = 0.5 * np.sum(c[:, 0] * np.roll(c[:, 1], -1) - np.roll(c[:, 0], -1) * c[:, 1])
+                  # outer shapes one way round, holes the other, so holes stay empty
+                  if (area > 0) == hole:
+                      c = c[::-1]
+                  pts = [(ox + x * scale, oy + y * scale) for x, y in c]
+                  parts.append(
+                      "M %.2f %.2f " % pts[0] + " ".join("L %.2f %.2f" % p for p in pts[1:]) + " Z"
+                  )
+              return " ".join(parts)
+
+
+          def draw_outline_preview(path_text, w, h, ox, oy, out_file, bg=(10, 10, 12)):
+              sc = 3
+              img = Image.new("RGB", (int(w * sc), int(h * sc)), bg)
+              d = ImageDraw.Draw(img)
+              for sub in path_text.split("Z"):
+                  nums = re.findall(r"-?\d+\.?\d*", sub)
+                  pts = [((float(nums[i]) - ox) * sc, (float(nums[i + 1]) - oy) * sc) for i in range(0, len(nums) - 1, 2)]
+                  if len(pts) < 3:
+                      continue
+                  # holes are the opposite way round
+                  area = 0.5 * sum(pts[i][0] * pts[(i + 1) % len(pts)][1] - pts[(i + 1) % len(pts)][0] * pts[i][1] for i in range(len(pts)))
+                  d.polygon(pts, fill=(255, 255, 255) if area > 0 else bg)
+              img.save(out_file)
+
+
+          logo_done = False
+          if logo_pic:
+              big = outline(logo_pic[1], VIEW_W, VIEW_H, ORIGIN_X, ORIGIN_Y)
+              if big:
+                  logo_done = True
+                  # 1) the vector logo used all over the app (same size and shape box as before)
+                  xml = (
+                      '<vector xmlns:android="http://schemas.android.com/apk/res/android"\n'
+                      '    android:width="14dp"\n    android:height="18dp"\n'
+                      '    android:viewportWidth="219.55"\n    android:viewportHeight="281.52">\n'
+                      '    <group\n        android:scaleX="1.00000"\n        android:scaleY="1.00000"\n'
+                      '        android:translateX="-143.060"\n        android:translateY="-106.740">\n'
+                      '        <path android:fillColor="#FFFFFFFF" android:pathData="%s" />\n'
+                      "    </group>\n</vector>\n" % big
+                  )
+                  n = 0
+                  for dp, dn, fn in os.walk(root):
+                      dn[:] = [d for d in dn if d not in (".git", "build", "iosApp")]
+                      if os.path.basename(dp) == "drawable" and "ic_logo.xml" in fn:
+                          with open(os.path.join(dp, "ic_logo.xml"), "w") as f:
+                              f.write(xml)
+                          n += 1
+                  print("Logo vector written to", n, "files")
+
+                  # 2) the animated logo on Home and the start screen
+                  pat_big = re.compile(r"private val BigPiece = PathParser\(\)\.parsePathString\(.*?\)\.toPath\(\)", re.S)
+                  pat_small = re.compile(r"private val SmallPiece = PathParser\(\)\.parsePathString\(.*?\)\.toPath\(\)", re.S)
+                  k = 0
+                  for dp, dn, fn in os.walk(root):
+                      dn[:] = [d for d in dn if d not in (".git", "build")]
+                      if "LayaMark.kt" in fn:
+                          p = os.path.join(dp, "LayaMark.kt")
+                          s = open(p, encoding="utf-8").read()
+                          s2 = pat_big.sub(lambda m: 'private val BigPiece = PathParser().parsePathString("%s").toPath()' % big, s, count=1)
+                          s2 = pat_small.sub(lambda m: 'private val SmallPiece = PathParser().parsePathString("M 0 0 Z").toPath()', s2, count=1)
+                          if s2 != s:
+                              open(p, "w", encoding="utf-8").write(s2)
+                              k += 1
+                  print("Animated logo updated in", k, "files")
+
+                  # 3) the small status-bar / notification icon (24 x 24)
+                  small = outline(logo_pic[1], 24, 24, 0, 0, fill=0.92)
+                  nxml = (
+                      '<vector xmlns:android="http://schemas.android.com/apk/res/android"\n'
+                      '    android:width="24dp"\n    android:height="24dp"\n'
+                      '    android:viewportWidth="24"\n    android:viewportHeight="24">\n'
+                      '    <path android:fillColor="#FFFFFFFF" android:pathData="%s" />\n</vector>\n' % small
+                  )
+                  np_ = os.path.join(res, "drawable", "ic_notification_logo.xml")
+                  if os.path.exists(np_):
+                      open(np_, "w").write(nxml)
+                      print("Notification icon written")
+                  if preview:
+                      draw_outline_preview(big, VIEW_W, VIEW_H, ORIGIN_X, ORIGIN_Y, os.path.join(preview, "logo_preview.png"))
+
+          if preview:
+              os.makedirs(preview, exist_ok=True)
+              # what a phone shows: the middle two thirds, cut to a circle / rounded square
+              S = 432
+              bgim = Image.new("RGBA", (648, 648), bg_col + (255,))
+              bgim.alpha_composite(fg_img)
+              crop = bgim.crop((108, 108, 540, 540)).resize((S, S), Image.LANCZOS)
+              m = Image.new("L", (S * 2, S * 2), 0)
+              ImageDraw.Draw(m).ellipse((0, 0, S * 2 - 1, S * 2 - 1), fill=255)
+              circ = crop.copy()
+              circ.putalpha(m.resize((S, S), Image.LANCZOS))
+              m2 = Image.new("L", (S * 2, S * 2), 0)
+              ImageDraw.Draw(m2).rounded_rectangle((0, 0, S * 2 - 1, S * 2 - 1), radius=S * 0.45, fill=255)
+              rr = crop.copy()
+              rr.putalpha(m2.resize((S, S), Image.LANCZOS))
+              sheet = Image.new("RGB", (S * 2 + 60, S + 40), (40, 40, 44))
+              sheet.paste(circ, (20, 20), circ)
+              sheet.paste(rr, (S + 40, 20), rr)
+              sheet.save(os.path.join(preview, "icon_preview.png"))
+          print("Done.")
+          PYEOF
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet pillow numpy opencv-python-headless
+          "$RUNNER_TEMP/venv/bin/python" "$RUNNER_TEMP/make_icon.py" .
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -212,4 +492,3 @@ jobs:
         with:
           name: yatiraj-apk
           path: app/build/outputs/apk/**/*.apk
-          
